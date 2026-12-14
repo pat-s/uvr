@@ -204,7 +204,16 @@ async fn resolve_lockfile(
             .values()
             .any(|s| s.is_bioc());
 
-    let bioc_release: Option<String> = if has_bioc {
+    // A lock that already holds Bioconductor packages reached them through a
+    // CRAN dependency; load the index up front so pinned packages keep their
+    // release.
+    let lock_has_bioc = existing.is_some_and(|lf| {
+        lf.packages
+            .iter()
+            .any(|p| p.source == uvr_core::lockfile::PackageSource::Bioconductor)
+    });
+
+    let bioc_release: Option<String> = if has_bioc || lock_has_bioc {
         Some(
             choose_bioc_release(
                 project,
@@ -296,6 +305,7 @@ async fn resolve_lockfile(
     // and resolve again until a pass needs nothing new (#193). Highest
     // resolution finishes in one pass unless a bound excludes the current
     // release, as an override to an older version does (#195).
+    let mut tried_bioc = false;
     let mut lockfile = loop {
         let result = {
             let chain = if !custom_registries.is_empty() || bioc_opt.is_some() {
@@ -328,30 +338,52 @@ async fn resolve_lockfile(
         // A CRAN package can import a Bioconductor one (ClassComparison
         // imports Biobase), which no `bioc = true` entry announces. When a
         // package is missing and no Bioconductor index is loaded, load it and
-        // resolve again if it has the package.
-        if bioc_opt.is_none() {
-            if let Err(uvr_core::error::UvrError::PackageNotFound(missing)) = &result {
-                let release = choose_bioc_release(
-                    project,
-                    client,
-                    upgrade,
-                    existing,
-                    actual_r_version.as_deref(),
-                )
-                .await;
-                match BiocRegistry::fetch_release(client, &release).await {
-                    Ok(bioc) if bioc.resolve_package(missing, None).is_ok() => {
-                        tracing::info!(
-                            "{missing} is not on CRAN; resolving it from Bioconductor {release}"
+        // resolve again if it has the package. A direct dependency from
+        // Bioconductor still needs `bioc = true` (#118), and the index is
+        // fetched at most once.
+        let transitive_missing = match &result {
+            Err(uvr_core::error::UvrError::PackageNotFound(missing))
+                if bioc_opt.is_none()
+                    && !tried_bioc
+                    && !project.manifest.dependencies.contains_key(missing.as_str())
+                    && !project
+                        .manifest
+                        .dev_dependencies
+                        .contains_key(missing.as_str()) =>
+            {
+                Some(missing)
+            }
+            _ => None,
+        };
+        if let Some(missing) = transitive_missing {
+            tried_bioc = true;
+            let release = choose_bioc_release(
+                project,
+                client,
+                upgrade,
+                existing,
+                actual_r_version.as_deref(),
+            )
+            .await;
+            match BiocRegistry::fetch_release(client, &release).await {
+                Ok(bioc) if bioc.contains(missing) => {
+                    tracing::info!(
+                        "{missing} is not on CRAN; resolving it from Bioconductor {release}"
+                    );
+                    if let Some(date) = &as_of {
+                        tracing::warn!(
+                            "exclude-newer {date} applies to CRAN only; Bioconductor \
+                             packages have no dated snapshot and resolve from their \
+                             current state"
                         );
-                        bioc_opt = Some(bioc);
-                        continue;
                     }
-                    Ok(_) => {}
-                    Err(e) => tracing::warn!(
-                        "Could not fetch the Bioconductor index to look for {missing}: {e}"
-                    ),
+                    bioc_opt = Some(bioc);
+                    continue;
                 }
+                Ok(_) => {}
+                Err(e) => tracing::warn!(
+                    "Could not fetch the Bioconductor index to look for {missing}: {e}"
+                ),
             }
         }
         let wanted = cran.take_wanted_history();

@@ -4138,4 +4138,37 @@ fn lock_finds_a_bioc_package_a_cran_dependency_imports() {
     assert!(lock.contains("name = \"biocdep\""), "{lock}");
     assert!(lock.contains("source = \"bioconductor\""), "{lock}");
     assert!(lock.contains("bioc_version = \"3.22\""), "{lock}");
+
+    // A second lock reuses the lockfile without fetching any index, which
+    // shows the frozen-lock check accepts a transitive Bioconductor package.
+    let empty_cache = TempDir::new().unwrap();
+    uvr_cmd()
+        .args(["lock"])
+        .current_dir(dir.path())
+        .env("UVR_CACHE_DIR", empty_cache.path())
+        .env("HTTPS_PROXY", "http://127.0.0.1:9")
+        .env("HTTP_PROXY", "http://127.0.0.1:9")
+        .env_remove("UVR_REPOS")
+        .assert()
+        .success();
+    assert_eq!(
+        fs::read_to_string(dir.path().join("uvr.lock")).unwrap(),
+        lock
+    );
+
+    // A direct dependency from Bioconductor still needs `bioc = true` (#118).
+    fs::remove_file(dir.path().join("uvr.lock")).unwrap();
+    fs::write(
+        &toml_path,
+        format!("{toml}\n[dependencies]\nbiocdep = \"*\"\n"),
+    )
+    .unwrap();
+    uvr_cmd()
+        .args(["lock"])
+        .current_dir(dir.path())
+        .env("UVR_CACHE_DIR", cache.path())
+        .env_remove("UVR_REPOS")
+        .assert()
+        .failure();
+    assert!(!dir.path().join("uvr.lock").exists());
 }
